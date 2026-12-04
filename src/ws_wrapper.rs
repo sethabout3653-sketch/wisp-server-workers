@@ -95,7 +95,6 @@ impl WebSocketReader {
 
 impl WebSocketWrapper {
 	pub fn connect(ws: WebSocket) -> (Self, WebSocketReader) {
-		// Bounded queue prevents unbounded memory growth from fast client bursts
 		let (read_tx, read_rx) = flume::bounded(MAX_INCOMING_QUEUE);
 		let closed = Arc::new(AtomicBool::new(false));
 		let close_event = Arc::new(Event::new());
@@ -153,12 +152,12 @@ impl WebSocketWrapper {
 
 			|this, item| {
 				Box::pin(async move {
-					// Apply backpressure when the browser/Cloudflare WS send buffer fills up
+					// Wrap Delay in SendWrapper so the future implements `Send`
 					while this.inner.buffered_amount() > MAX_WS_BUFFERED_BYTES {
 						if this.closed.load(Ordering::Acquire) {
 							return Err(WispError::WsImplSocketClosed);
 						}
-						Delay::from(Duration::from_millis(5)).await;
+						SendWrapper::new(Delay::from(Duration::from_millis(5))).await;
 					}
 
 					if this.closed.load(Ordering::Acquire) {
