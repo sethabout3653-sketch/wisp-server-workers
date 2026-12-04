@@ -1,6 +1,9 @@
-use std::sync::{
-	atomic::{AtomicBool, Ordering},
-	Arc,
+use std::{
+	sync::{
+		atomic::{AtomicBool, Ordering},
+		Arc,
+	},
+	time::Duration,
 };
 
 use event_listener::Event;
@@ -16,11 +19,16 @@ use wisp_mux::{
 	WispError,
 };
 use worker::{
-	console_log,
 	js_sys::{ArrayBuffer, Uint8Array},
 	wasm_bindgen::{closure::Closure, JsCast},
 	worker_sys::web_sys::{BinaryType, MessageEvent, WebSocket},
+	Delay,
 };
+
+// Pause sending to the client WebSocket if more than 256 KB is queued in JS/runtime memory.
+// This prevents OOM crashes on large WASM/JS responses like oxc.
+const MAX_WS_BUFFERED_BYTES: u32 = 256 * 1024;
+const MAX_INCOMING_QUEUE: usize = 64;
 
 #[derive(Error, Debug)]
 pub enum WebSocketError {
@@ -50,6 +58,8 @@ pub struct WebSocketWrapper {
 	// used to retain the closures
 	#[allow(dead_code)]
 	onclose: SendWrapper<Closure<dyn Fn()>>,
+	#[allow(dead_code)]
+	onerror: SendWrapper<Closure<dyn Fn()>>,
 	#[allow(dead_code)]
 	onmessage: SendWrapper<Closure<dyn Fn(MessageEvent)>>,
 }
@@ -85,16 +95,16 @@ impl WebSocketReader {
 
 impl WebSocketWrapper {
 	pub fn connect(ws: WebSocket) -> (Self, WebSocketReader) {
-		let (read_tx, read_rx) = flume::unbounded();
+		// Bounded queue prevents unbounded memory growth from fast client bursts
+		let (read_tx, read_rx) = flume::bounded(MAX_INCOMING_QUEUE);
 		let closed = Arc::new(AtomicBool::new(false));
-
 		let close_event = Arc::new(Event::new());
 
 		let onmessage_tx = read_tx.clone();
 		let onmessage = Closure::wrap(Box::new(move |evt: MessageEvent| {
 			if let Ok(arr) = evt.data().dyn_into::<ArrayBuffer>() {
-				let _ =
-					onmessage_tx.send(WebSocketMessage::Message(Uint8Array::new(&arr).to_vec()));
+				let _ = onmessage_tx
+					.try_send(WebSocketMessage::Message(Uint8Array::new(&arr).to_vec()));
 			}
 		}) as Box<dyn Fn(MessageEvent)>);
 
@@ -105,9 +115,17 @@ impl WebSocketWrapper {
 			onclose_event.notify(usize::MAX);
 		}) as Box<dyn Fn()>);
 
+		let onerror_closed = closed.clone();
+		let onerror_event = close_event.clone();
+		let onerror = Closure::wrap(Box::new(move || {
+			onerror_closed.store(true, Ordering::Release);
+			onerror_event.notify(usize::MAX);
+		}) as Box<dyn Fn()>);
+
 		ws.set_binary_type(BinaryType::Arraybuffer);
 		ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
 		ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+		ws.set_onerror(Some(onerror.as_ref().unchecked_ref()));
 
 		(
 			Self {
@@ -115,6 +133,7 @@ impl WebSocketWrapper {
 				close_event: close_event.clone(),
 				closed: closed.clone(),
 				onclose: SendWrapper::new(onclose),
+				onerror: SendWrapper::new(onerror),
 				onmessage: SendWrapper::new(onmessage),
 			},
 			WebSocketReader {
@@ -131,8 +150,21 @@ impl WebSocketWrapper {
 		let close_event = self.close_event.clone();
 		Box::pin(async_iterator_transport_write(
 			self,
+
 			|this, item| {
 				Box::pin(async move {
+					// Apply backpressure when the browser/Cloudflare WS send buffer fills up
+					while this.inner.buffered_amount() > MAX_WS_BUFFERED_BYTES {
+						if this.closed.load(Ordering::Acquire) {
+							return Err(WispError::WsImplSocketClosed);
+						}
+						Delay::from(Duration::from_millis(5)).await;
+					}
+
+					if this.closed.load(Ordering::Acquire) {
+						return Err(WispError::WsImplSocketClosed);
+					}
+
 					this.inner
 						.send_with_js_u8_array(&Uint8Array::from(&item[..]))
 						.map_err(|x| WebSocketError::SendFailed(format!("{x:?}")))?;
@@ -140,6 +172,7 @@ impl WebSocketWrapper {
 				})
 			},
 			(ws, closed, close_event),
+
 			|(ws, closed, close_event)| {
 				Box::pin(async move {
 					ws.set_onopen(None);
@@ -149,8 +182,8 @@ impl WebSocketWrapper {
 					closed.store(true, Ordering::Release);
 					close_event.notify(usize::MAX);
 
-					ws.close()
-						.map_err(|x| WebSocketError::CloseFailed(format!("{x:?}")).into())
+					let _ = ws.close();
+					Ok(())
 				})
 			},
 		))
