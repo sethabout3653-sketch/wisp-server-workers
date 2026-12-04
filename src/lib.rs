@@ -21,6 +21,14 @@ fn to_worker(val: WispError) -> Error {
 	Error::RustError(val.to_string())
 }
 
+fn is_blocked_telemetry(host: &str) -> bool {
+	host.ends_with("doubleclick.net")
+		|| host.ends_with("googlesyndication.com")
+		|| host.ends_with("google-analytics.com")
+		|| host.ends_with("googletagmanager.com")
+		|| host.ends_with("https://googlesyndication.com")
+}
+
 async fn stream_handler(
 	packet: ConnectPacket,
 	stream: MuxStream<impl TransportWrite>,
@@ -44,7 +52,8 @@ async fn ws_handler(ws: WebSocket, env: Env) -> Result<()> {
 
 	console_log!("Accepted websocket");
 
-	let (server, fut) = ServerMux::new(rx.into_read(), tx.into_write(), 128, None)
+	// Lowered buffer size from 128 -> 16 to stay well under Cloudflare's 128 MB RAM limit
+	let (server, fut) = ServerMux::new(rx.into_read(), tx.into_write(), 16, None)
 		.await
 		.map_err(to_worker)?
 		.with_no_required_extensions();
@@ -55,7 +64,7 @@ async fn ws_handler(ws: WebSocket, env: Env) -> Result<()> {
 		console_warn!("Mux future result: {:?}", fut.await);
 	});
 
-	let connected_vec = Arc::new(Mutex::new(Vec::new()));
+	let active_streams = Arc::new(Mutex::new(0usize));
 
 	let allowed_host_regex = env.var("allowed_host_regex").ok().and_then(|x| {
 		let regex = Regex::try_from(x.to_string()).ok();
@@ -66,34 +75,42 @@ async fn ws_handler(ws: WebSocket, env: Env) -> Result<()> {
 	});
 
 	while let Some((packet, stream)) = server.wait_for_stream().await {
-		let connected_vec = connected_vec.clone();
-		let stream_ident = (packet.host.clone(), packet.port);
-		let mut locked = connected_vec.lock().await;
-		if locked.contains(&stream_ident) || locked.len() >= 6 {
+		if is_blocked_telemetry(&packet.host) {
 			stream
-				.close(CloseReason::ServerStreamThrottled)
+				.close(CloseReason::ServerStreamBlockedAddress)
 				.await
 				.map_err(to_worker)?;
-			console_warn!("Blocked stream creation because one stream for that combo was already created or too many sockets were created");
 			continue;
 		}
+
 		if let Some(ref regex) = allowed_host_regex {
 			if !regex.is_match(&packet.host) {
 				stream
 					.close(CloseReason::ServerStreamBlockedAddress)
 					.await
 					.map_err(to_worker)?;
+				continue;
 			}
 		}
-		locked.push(stream_ident.clone());
-		drop(locked);
-		console_log!("Created stream");
+
+		let active_streams = active_streams.clone();
+		let mut count = active_streams.lock().await;
+		// Raised concurrent socket cap from 6 -> 24 and removed the 1-socket-per-host block
+		if *count >= 24 {
+			stream
+				.close(CloseReason::ServerStreamThrottled)
+				.await
+				.map_err(to_worker)?;
+			console_warn!("Throttled stream: max concurrent sockets (24) reached");
+			continue;
+		}
+		*count += 1;
+		drop(count);
+
 		spawn_local(async move {
-			console_warn!(
-				"Stream handle future result: {:?}",
-				stream_handler(packet, stream).await
-			);
-			connected_vec.lock().await.retain(|x| *x != stream_ident);
+			let _ = stream_handler(packet, stream).await;
+			let mut count = active_streams.lock().await;
+			*count = count.saturating_sub(1);
 		})
 	}
 
