@@ -8,7 +8,7 @@ use std::{
 
 use event_listener::Event;
 use flume::Receiver;
-use futures_util::FutureExt;
+use futures_util::{channel::oneshot, FutureExt};
 use send_wrapper::SendWrapper;
 use thiserror::Error;
 use wisp_mux::{
@@ -21,6 +21,7 @@ use wisp_mux::{
 use worker::{
 	js_sys::{ArrayBuffer, Uint8Array},
 	wasm_bindgen::{closure::Closure, JsCast},
+	wasm_bindgen_futures::spawn_local,
 	worker_sys::web_sys::{BinaryType, MessageEvent, WebSocket},
 	Delay,
 };
@@ -152,12 +153,16 @@ impl WebSocketWrapper {
 
 			|this, item| {
 				Box::pin(async move {
-					// Wrap Delay in SendWrapper so the future implements `Send`
 					while this.inner.buffered_amount() > MAX_WS_BUFFERED_BYTES {
 						if this.closed.load(Ordering::Acquire) {
 							return Err(WispError::WsImplSocketClosed);
 						}
-						SendWrapper::new(Delay::from(Duration::from_millis(5))).await;
+						let (tx, rx) = oneshot::channel::<()>();
+						spawn_local(async move {
+							Delay::from(Duration::from_millis(5)).await;
+							let _ = tx.send(());
+						});
+						let _ = rx.await;
 					}
 
 					if this.closed.load(Ordering::Acquire) {
