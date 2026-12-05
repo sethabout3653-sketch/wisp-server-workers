@@ -1,165 +1,192 @@
-use std::sync::{
-	atomic::{AtomicUsize, Ordering},
-	Arc,
+use std::{
+	sync::{
+		atomic::{AtomicBool, Ordering},
+		Arc,
+	},
+	time::Duration,
 };
 
-use regex::Regex;
-use tokio_util::compat::FuturesAsyncReadCompatExt;
+use event_listener::Event;
+use flume::Receiver;
+use futures_util::FutureExt;
+use send_wrapper::SendWrapper;
+use thiserror::Error;
 use wisp_mux::{
-	packet::{CloseReason, ConnectPacket, StreamType},
-	stream::MuxStream,
-	ws::TransportWrite,
-	ServerMux, WispError,
+	ws::{
+		async_iterator_transport_read, async_iterator_transport_write, Payload, TransportRead,
+		TransportWrite,
+	},
+	WispError,
 };
 use worker::{
-	console_log, console_warn, event, wasm_bindgen_futures::spawn_local,
-	worker_sys::web_sys::WebSocket, Context, Env, Error, Headers, Request, Response, ResponseBody,
-	Result, Socket, WebSocketPair,
+	js_sys::{ArrayBuffer, Uint8Array},
+	wasm_bindgen::{closure::Closure, JsCast},
+	wasm_bindgen_futures::spawn_local,
+	worker_sys::web_sys::{BinaryType, MessageEvent, WebSocket},
+	Delay,
 };
-use ws_wrapper::WebSocketWrapper;
 
-mod ws_wrapper;
+const MAX_WS_BUFFERED_BYTES: u32 = 256 * 1024;
+const MAX_INCOMING_QUEUE: usize = 64;
 
-// Cloudflare Workers hard limit is 6 concurrent outbound TCP sockets per isolate.
-// Anything higher causes Cloudflare's runtime to kill the isolate.
-const MAX_CONCURRENT_SOCKETS: usize = 6;
-const COPY_BUFFER_SIZE: usize = 4096;
+#[derive(Error, Debug)]
+pub enum WebSocketError {
+	#[error("Unknown JS WebSocket wrapper error: {0:?}")]
+	Unknown(String),
+	#[error("Failed to call WebSocket.send: {0:?}")]
+	SendFailed(String),
+	#[error("Failed to call WebSocket.close: {0:?}")]
+	CloseFailed(String),
+}
 
-struct StreamGuard(Arc<AtomicUsize>);
-
-impl Drop for StreamGuard {
-	fn drop(&mut self) {
-		self.0.fetch_sub(1, Ordering::SeqCst);
+impl From<WebSocketError> for WispError {
+	fn from(err: WebSocketError) -> Self {
+		Self::WsImplError(Box::new(err))
 	}
 }
 
-fn to_worker(val: WispError) -> Error {
-	Error::RustError(val.to_string())
+pub enum WebSocketMessage {
+	Message(Vec<u8>),
 }
 
-fn is_blocked_telemetry(host: &str) -> bool {
-	host.ends_with("doubleclick.net")
-		|| host.ends_with("googlesyndication.com")
-		|| host.ends_with("google-analytics.com")
-		|| host.ends_with("googletagmanager.com")
+pub struct WebSocketWrapper {
+	pub inner: Arc<SendWrapper<WebSocket>>,
+	close_event: Arc<Event>,
+	closed: Arc<AtomicBool>,
+
+	#[allow(dead_code)]
+	onclose: SendWrapper<Closure<dyn Fn()>>,
+	#[allow(dead_code)]
+	onerror: SendWrapper<Closure<dyn Fn()>>,
+	#[allow(dead_code)]
+	onmessage: SendWrapper<Closure<dyn Fn(MessageEvent)>>,
 }
 
-async fn stream_handler(
-	packet: ConnectPacket,
-	stream: MuxStream<impl TransportWrite>,
-) -> Result<()> {
-	match packet.stream_type {
-		StreamType::Tcp => {
-			let mut socket = match Socket::builder().connect(&packet.host, packet.port) {
-				Ok(s) => s,
-				Err(e) => {
-					let _ = stream.close(CloseReason::ServerStreamUnreachable).await;
-					return Err(e);
+pub struct WebSocketReader {
+	read_rx: Receiver<WebSocketMessage>,
+	closed: Arc<AtomicBool>,
+	close_event: Arc<Event>,
+}
+
+impl WebSocketReader {
+	pub fn into_read(self) -> impl TransportRead {
+		Box::pin(async_iterator_transport_read(self, |this| {
+			Box::pin(async {
+				use WebSocketMessage as M;
+				if this.closed.load(Ordering::Acquire) {
+					return Err(WispError::WsImplSocketClosed);
 				}
-			};
-			let mut wisp_socket = stream.into_async_rw().compat();
-			let _ = tokio::io::copy_bidirectional_with_sizes(
-				&mut socket,
-				&mut wisp_socket,
-				COPY_BUFFER_SIZE,
-				COPY_BUFFER_SIZE,
-			)
-			.await;
-		}
-		StreamType::Udp | StreamType::Other(_) => stream
-			.close(CloseReason::ServerStreamInvalidInfo)
-			.await
-			.map_err(to_worker)?,
+
+				let res = futures_util::select! {
+					data = this.read_rx.recv_async() => data.ok(),
+					() = this.close_event.listen().fuse() => None
+				};
+
+				match res {
+					Some(M::Message(x)) => Ok(Some((Payload::from(x), this))),
+					None => Ok(None),
+				}
+			})
+		}))
 	}
-	Ok(())
 }
 
-async fn ws_handler(ws: WebSocket, env: Env) -> Result<()> {
-	let (tx, rx) = WebSocketWrapper::connect(ws);
-	console_log!("Accepted websocket");
+impl WebSocketWrapper {
+	pub fn connect(ws: WebSocket) -> (Self, WebSocketReader) {
+		let (read_tx, read_rx) = flume::bounded(MAX_INCOMING_QUEUE);
+		let closed = Arc::new(AtomicBool::new(false));
+		let close_event = Arc::new(Event::new());
 
-	let (server, fut) = ServerMux::new(rx.into_read(), tx.into_write(), 8, None)
-		.await
-		.map_err(to_worker)?
-		.with_no_required_extensions();
-	console_log!("Created mux");
-
-	spawn_local(async move {
-		console_warn!("Mux future result: {:?}", fut.await);
-	});
-
-	let active_streams = Arc::new(AtomicUsize::new(0));
-	let allowed_host_regex = env.var("allowed_host_regex").ok().and_then(|x| {
-		let regex = Regex::try_from(x.to_string()).ok();
-		if regex.is_none() {
-			console_warn!("allowed_host_regex was invalid. continuing without allowed_host_regex");
-		}
-		regex
-	});
-
-	while let Some((packet, stream)) = server.wait_for_stream().await {
-		if is_blocked_telemetry(&packet.host) {
-			stream
-				.close(CloseReason::ServerStreamBlockedAddress)
-				.await
-				.map_err(to_worker)?;
-			continue;
-		}
-
-		if let Some(ref regex) = allowed_host_regex {
-			if !regex.is_match(&packet.host) {
-				stream
-					.close(CloseReason::ServerStreamBlockedAddress)
-					.await
-					.map_err(to_worker)?;
-				continue;
+		let onmessage_tx = read_tx.clone();
+		let onmessage = Closure::wrap(Box::new(move |evt: MessageEvent| {
+			if let Ok(arr) = evt.data().dyn_into::<ArrayBuffer>() {
+				let _ = onmessage_tx
+					.try_send(WebSocketMessage::Message(Uint8Array::new(&arr).to_vec()));
 			}
-		}
+		}) as Box<dyn Fn(MessageEvent)>);
 
-		if active_streams.load(Ordering::SeqCst) >= MAX_CONCURRENT_SOCKETS {
-			stream
-				.close(CloseReason::ServerStreamThrottled)
-				.await
-				.map_err(to_worker)?;
-			continue;
-		}
+		let onclose_closed = closed.clone();
+		let onclose_event = close_event.clone();
+		let onclose = Closure::wrap(Box::new(move || {
+			onclose_closed.store(true, Ordering::Release);
+			onclose_event.notify(usize::MAX);
+		}) as Box<dyn Fn()>);
 
-		active_streams.fetch_add(1, Ordering::SeqCst);
-		let guard = StreamGuard(active_streams.clone());
+		let onerror_closed = closed.clone();
+		let onerror_event = close_event.clone();
+		let onerror = Closure::wrap(Box::new(move || {
+			onerror_closed.store(true, Ordering::Release);
+			onerror_event.notify(usize::MAX);
+		}) as Box<dyn Fn()>);
 
-		spawn_local(async move {
-			let _guard = guard;
-			let _ = stream_handler(packet, stream).await;
-		});
+		ws.set_binary_type(BinaryType::Arraybuffer);
+		ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+		ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+		ws.set_onerror(Some(onerror.as_ref().unchecked_ref()));
+
+		(
+			Self {
+				inner: Arc::new(SendWrapper::new(ws)),
+				close_event: close_event.clone(),
+				closed: closed.clone(),
+				onclose: SendWrapper::new(onclose),
+				onerror: SendWrapper::new(onerror),
+				onmessage: SendWrapper::new(onmessage),
+			},
+			WebSocketReader {
+				read_rx,
+				closed,
+				close_event,
+			},
+		)
 	}
 
-	Ok(())
-}
+	pub fn into_write(self) -> impl TransportWrite {
+		let ws = self.inner.clone();
+		let closed = self.closed.clone();
+		let close_event = self.close_event.clone();
+		Box::pin(async_iterator_transport_write(
+			self,
 
-#[event(fetch)]
-async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
-	let is_ws = req
-		.headers()
-		.get("Upgrade")?
-		.unwrap_or_default()
-		.eq_ignore_ascii_case("websocket");
+			|this, item| {
+				Box::pin(async move {
+					while this.inner.buffered_amount() > MAX_WS_BUFFERED_BYTES {
+						if this.closed.load(Ordering::Acquire) {
+							return Err(WispError::WsImplSocketClosed);
+						}
+						let (tx, rx) = flume::bounded::<()>(1);
+						spawn_local(async move {
+							Delay::from(Duration::from_millis(5)).await;
+							let _ = tx.send(());
+						});
+						let _ = rx.recv_async().await;
+					}
 
-	if !is_ws {
-		return Ok(
-			Response::from_body(ResponseBody::Body(include_bytes!("426.jpg").to_vec()))?
-				.with_status(426)
-				.with_headers(Headers::from_iter(
-					[("Content-Type", "image/jpeg")].into_iter(),
-				)),
-		);
+					if this.closed.load(Ordering::Acquire) {
+						return Err(WispError::WsImplSocketClosed);
+					}
+
+					this.inner
+						.send_with_js_u8_array(&Uint8Array::from(&item[..]))
+						.map_err(|x| WebSocketError::SendFailed(format!("{x:?}")))?;
+					Ok(this)
+				})
+			},
+			(ws, closed, close_event),
+
+			|(ws, closed, close_event)| {
+				Box::pin(async move {
+					ws.set_onopen(None);
+					ws.set_onclose(None);
+					ws.set_onerror(None);
+					ws.set_onmessage(None);
+					closed.store(true, Ordering::Release);
+					close_event.notify(usize::MAX);
+
+					let _ = ws.close();
+					Ok(())
+				})
+			},
+		))
 	}
-
-	let pair = WebSocketPair::new()?;
-	pair.server.accept()?;
-	let server = pair.server;
-	spawn_local(async move {
-		let _ = ws_handler(server.as_ref().clone(), env).await;
-	});
-
-	Response::from_websocket(pair.client)
 }
