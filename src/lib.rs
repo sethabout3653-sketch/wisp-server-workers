@@ -19,10 +19,7 @@ use ws_wrapper::WebSocketWrapper;
 
 mod ws_wrapper;
 
-// Cloudflare Workers hard limit is 6 concurrent outbound TCP sockets per isolate
 const MAX_CONCURRENT_SOCKETS: usize = 6;
-// Keep copy buffers small (4KB) to prevent OOM when streaming large WASM payloads like oxc
-const COPY_BUFFER_SIZE: usize = 4096;
 
 struct StreamGuard(Arc<AtomicUsize>);
 
@@ -57,13 +54,7 @@ async fn stream_handler(
                 }
             };
             let mut wisp_socket = stream.into_async_rw().compat();
-            let _ = tokio::io::copy_bidirectional_with_sizes(
-                &mut socket,
-                &mut wisp_socket,
-                COPY_BUFFER_SIZE,
-                COPY_BUFFER_SIZE,
-            )
-            .await;
+            let _ = tokio::io::copy_bidirectional(&mut socket, &mut wisp_socket).await;
         }
         StreamType::Udp | StreamType::Other(_) => stream
             .close(CloseReason::ServerStreamInvalidInfo)
@@ -77,7 +68,6 @@ async fn ws_handler(ws: WebSocket, env: Env) -> Result<()> {
     let (tx, rx) = WebSocketWrapper::connect(ws);
     console_log!("Accepted websocket");
 
-    // Buffer size 8 keeps backpressure tight so large WASM downloads don't exhaust 128MB RAM
     let (server, fut) = ServerMux::new(rx.into_read(), tx.into_write(), 8, None)
         .await
         .map_err(to_worker)?
